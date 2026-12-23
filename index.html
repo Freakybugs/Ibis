@@ -1,0 +1,243 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Brush QR">
+<title>Brush QR</title>
+<style>
+:root{color-scheme:light dark;--bg:#f3f5f7;--card:#fff;--ink:#17202a;--acc:#1667c7}
+@media(prefers-color-scheme:dark){:root{--bg:#12161b;--card:#1d232b;--ink:#eef1f4;--acc:#6db0ff}}
+body{margin:0 auto;max-width:30rem;padding:calc(1rem + env(safe-area-inset-top)) 1rem 2rem;background:var(--bg);color:var(--ink);font:16px/1.45 system-ui,sans-serif}
+section{background:var(--card);border-radius:12px;padding:1rem;margin:.75rem 0}
+input,select,button{font:inherit;width:100%;box-sizing:border-box;min-height:44px}
+button{background:var(--acc);color:var(--bg);border:0;border-radius:8px;margin-top:.5rem;font-weight:600}
+button:disabled{opacity:.4}
+canvas,img{display:block;max-width:100%;margin:.5rem auto}
+#shape{max-height:12rem;background:#888}
+</style>
+</head>
+<body>
+<h1>Brush QR</h1>
+<p>Makes an ibisPaint QR from a Dip Pen (Hard) template. Enter settings by hand. Settings in your brush file are not converted yet.</p>
+
+<section>
+  <label for="file">Brush file (.brush, .brushset or .sut)</label>
+  <input id="file" type="file">
+  <p id="status" role="status"></p>
+  <select id="pick" hidden aria-label="Shape image"></select>
+  <img id="shape" alt="Extracted brush shape" hidden>
+  <button id="saveShape" disabled>Save Shape.png</button>
+</section>
+
+<section>
+  <label for="thick">Start Thickness (0–200%)</label>
+  <input id="thick" type="number" min="0" max="200" step="any" value="0">
+  <label for="jitter">Position Jitter (0–1600%)</label>
+  <input id="jitter" type="number" min="0" max="1600" step="any" value="0">
+  <label for="speed">Speed Thickness (0–200%)</label>
+  <input id="speed" type="number" min="0" max="200" step="any" value="0">
+  <label for="spacing">Spacing, experimental (stored value, not %)</label>
+  <input id="spacing" type="number" min="0.01" max="10" step="any" value="0.22">
+  <p>The template stores 0.22. Your export reported as spacing 200 stores 1.6.</p>
+  <p id="invalid" role="alert"></p>
+  <canvas id="qr"></canvas>
+  <button id="saveQR" disabled>Save QR code</button>
+</section>
+
+<script src="https://cdn.jsdelivr.net/npm/pako@2.1.0/dist/pako.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+// id: byte offset of a Float32, and the divisor from input to stored value
+const FIELDS = { thick: [28, 100], spacing: [48, 1], jitter: [88, 100], speed: [120, 100] };
+const TEMPLATE = 'SVBCWgACI0xjZGBiYmBgLGAAkkDACMIODgwMjh8Y4MC+AYJBwC7RfR2IvUKBSRYmhg5wieMD6HrsZs6cBaQENrywNMs8evtKy5cQh4mfqtxAYkv9GRxXPoxm5Vc9kvzxdoknSP1/ILAH0rY+Z846LMBqBVZ9uAETqvsMkvxggsjhgUMMgw/205kzZ0EY4t5/HQA=';
+let qrBlob, shapeBlob, shapes = [], job = 0;
+
+/* ---- ibisPaint payload ---- */
+function buildPayload(values) {
+  const q = Uint8Array.from(atob(TEMPLATE), c => c.charCodeAt(0));
+  const body = pako.inflateRaw(q.subarray(8));
+  if (body.length !== 380) throw new Error('Unexpected template layout');
+  const view = new DataView(body.buffer, body.byteOffset);
+  for (const [id, [offset, scale]] of Object.entries(FIELDS))
+    view.setFloat32(offset, values[id] / scale, false);
+  const packed = pako.deflateRaw(body, { level: 6 });
+  const out = new Uint8Array(8 + packed.length);
+  out.set(q.subarray(0, 8));
+  out.set(packed, 8);
+  return out;
+}
+
+function drawQR() {
+  qrBlob = null;
+  $('saveQR').disabled = true;
+  const canvas = $('qr');
+  canvas.hidden = true;
+  const bad = Object.keys(FIELDS).some(id => $(id).value === '' || !$(id).validity.valid);
+  $('invalid').textContent = bad ? 'Fill in every setting within its range.' : '';
+  if (bad) return;
+  const values = Object.fromEntries(Object.keys(FIELDS).map(id => [id, Number($(id).value)]));
+  const code = qrcode(0, 'M');
+  // One character per byte. This library keeps the low 8 bits, with no UTF-8 conversion.
+  code.addData(String.fromCharCode(...buildPayload(values)), 'Byte');
+  code.make();
+  const n = code.getModuleCount(), s = 8, quiet = 4;
+  canvas.width = canvas.height = (n + quiet * 2) * s;
+  const g = canvas.getContext('2d');
+  g.fillStyle = '#fff';
+  g.fillRect(0, 0, canvas.width, canvas.height);
+  g.fillStyle = '#000';
+  for (let r = 0; r < n; r++)
+    for (let c = 0; c < n; c++)
+      if (code.isDark(r, c)) g.fillRect((c + quiet) * s, (r + quiet) * s, s, s);
+  canvas.hidden = false;
+  canvas.toBlob(b => { qrBlob = b; $('saveQR').disabled = !b; }, 'image/png');
+}
+
+/* ---- Procreate: a ZIP archive ---- */
+async function readProcreate(file) {
+  const zip = await JSZip.loadAsync(await file.arrayBuffer());
+  const found = [];
+  for (const entry of Object.values(zip.files)) {
+    if (entry.dir || !/(^|\/)shape\.png$/i.test(entry.name)) continue;
+    const bytes = await entry.async('uint8array');
+    found.push({ label: entry.name, blob: new Blob([bytes], { type: 'image/png' }) });
+  }
+  return found;
+}
+
+/* ---- Clip Studio: SQLite, with PNGs embedded inside blobs ---- */
+const SQL_BASE = 'https://cdn.jsdelivr.net/npm/sql.js@1.10.3/dist/';
+let sqlReady;
+function loadSql() {
+  sqlReady ||= new Promise((resolve, reject) => {
+    const tag = document.createElement('script');
+    tag.src = SQL_BASE + 'sql-wasm.js';
+    tag.onload = () => initSqlJs({ locateFile: f => SQL_BASE + f }).then(resolve, reject);
+    tag.onerror = () => reject(new Error('Could not load the SQLite reader'));
+    document.head.append(tag);
+  }).catch(e => { sqlReady = null; throw e; });
+  return sqlReady;
+}
+
+function carvePNGs(data) {
+  const sig = [137, 80, 78, 71, 13, 10, 26, 10], found = [];
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  for (let i = 0; i + 33 <= data.length; i++) {
+    if (!sig.every((v, k) => data[i + k] === v)) continue;
+    let p = i + 8;
+    while (p + 12 <= data.length) {
+      const length = view.getUint32(p);
+      const type = String.fromCharCode(...data.subarray(p + 4, p + 8));
+      p += 12 + length;
+      if (type === 'IEND' && p <= data.length) {
+        found.push({ area: view.getUint32(i + 16) * view.getUint32(i + 20),
+                     size: `${view.getUint32(i + 16)}×${view.getUint32(i + 20)}`,
+                     bytes: data.slice(i, p) });
+        break;
+      }
+    }
+  }
+  return found;
+}
+
+async function readClipStudio(file) {
+  const SQL = await loadSql();
+  const db = new SQL.Database(new Uint8Array(await file.arrayBuffer()));
+  try {
+    const found = [];
+    const tables = db.exec("SELECT name FROM sqlite_master WHERE type='table'")[0]?.values || [];
+    for (const [table] of tables) {
+      const query = db.prepare(`SELECT * FROM "${table.replace(/"/g, '""')}"`);
+      while (query.step())
+        for (const cell of query.get())
+          if (cell instanceof Uint8Array) found.push(...carvePNGs(cell));
+      query.free();
+    }
+    found.sort((a, b) => b.area - a.area);
+    return found.map((f, i) => ({ label: `Image ${i + 1} (${f.size})`,
+      blob: new Blob([f.bytes], { type: 'image/png' }) }));
+  } finally {
+    db.close();
+  }
+}
+
+/* ---- UI ---- */
+function showShape(i) {
+  shapeBlob = shapes[i]?.blob || null;
+  URL.revokeObjectURL($('shape').src);
+  if (shapeBlob) $('shape').src = URL.createObjectURL(shapeBlob);
+  $('shape').hidden = !shapeBlob;
+  $('saveShape').disabled = !shapeBlob;
+}
+
+$('file').onchange = async () => {
+  const file = $('file').files[0], mine = ++job;
+  shapes = [];
+  showShape(0);
+  $('pick').hidden = true;
+  if (!file) return;
+  $('status').textContent = 'Reading…';
+  try {
+    const ext = file.name.split('.').pop().toLowerCase();
+    if (!['brush', 'brushset', 'sut'].includes(ext)) throw new Error('Choose a .brush, .brushset or .sut file');
+    if (file.size > 100 * 1024 * 1024) throw new Error('File is larger than 100 MB');
+    const result = ext === 'sut' ? await readClipStudio(file) : await readProcreate(file);
+    if (mine !== job) return;
+    shapes = result;
+    $('pick').replaceChildren(...shapes.map((s, i) => new Option(s.label, i)));
+    $('pick').hidden = shapes.length < 2;
+    showShape(0);
+    $('status').textContent = shapes.length
+      ? (ext === 'sut' ? 'Check the preview. An image may be a thumbnail, not the brush tip.' : 'Shape found.')
+      : 'No shape image found. The brush may use a built-in shape.';
+  } catch (e) {
+    if (mine === job) $('status').textContent = 'Could not read the file: ' + e.message;
+  }
+};
+
+async function save(blob, name) {
+  const file = new File([blob], name, { type: 'image/png' });
+  if (navigator.canShare?.({ files: [file] })) {
+    try { await navigator.share({ files: [file] }); return; }
+    catch (e) { if (e.name === 'AbortError') return; }
+  }
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+}
+
+$('pick').onchange = () => showShape(Number($('pick').value));
+$('saveShape').onclick = () => save(shapeBlob, 'Shape.png');
+$('saveQR').onclick = () => save(qrBlob, 'ibis-brush-qr.png');
+for (const id in FIELDS) $(id).oninput = drawQR;
+drawQR();
+
+/* ---- Home screen install ---- */
+if (location.protocol === 'https:') {
+  const icon = document.createElement('canvas');
+  icon.width = icon.height = 512;
+  const g = icon.getContext('2d');
+  g.fillStyle = '#1667c7'; g.fillRect(0, 0, 512, 512);
+  g.fillStyle = '#fff'; g.font = 'bold 200px sans-serif'; g.textAlign = 'center';
+  g.fillText('QR', 256, 325);
+  const png = icon.toDataURL();
+  const here = location.href.split('#')[0];
+  const manifest = { name: 'Brush QR', short_name: 'Brush QR', start_url: here, display: 'standalone',
+    background_color: '#12161b', theme_color: '#1667c7',
+    icons: [{ src: png, sizes: '512x512', type: 'image/png' }] };
+  for (const [rel, href] of [['apple-touch-icon', png],
+      ['manifest', 'data:application/manifest+json,' + encodeURIComponent(JSON.stringify(manifest))]]) {
+    const link = document.createElement('link');
+    link.rel = rel; link.href = href;
+    document.head.append(link);
+  }
+}
+</script>
+</body>
+</html>
